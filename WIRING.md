@@ -26,9 +26,9 @@ mirrored, so let the continuity test settle any doubt.
 | +B (backup/memory power) | A18, B10 | A16 | WHT/RED | +12 V |
 | Ground | A16, B18 | A11, B11 | BLK | GND (shared with the Arduino GND) |
 | Speedo / VSS pulse in | **A12** | **A4** | BLU/WHT | NPN collector ← D9 |
-| Tach pulse in (ECM "RPM OUT / NEP") | **A13** | **A3** | BLU | NPN collector ← D10 |
+| Tach pulse in (ECM "RPM OUT / NEP") | **A13** | **A3** | BLU | NPN/NMOS + **12 V pull-up** (confirmed) |
 | Fuel gauge sender | A3 | B13 | YEL/BLK | (later) |
-| Multiplex comm line (coolant temp, etc.) | A2 | A5 | WHT/GRN | (later) |
+| Multiplex comm line (coolant, lamps) | A2 | A5 | WHT/GRN | NMOS drain ← D10 (SEFMJ bus, see README) |
 
 Other DX pins for later stages: B12 GRN/YEL and B13 GRN/RED (turn signals), B20 YEL/RED (oil pressure),
 B21 GRN/ORN (MIL), B14 PNK (SRS), B16 RED/BLK and B17 RED (circuits 11 and 12: brake and charge lamps),
