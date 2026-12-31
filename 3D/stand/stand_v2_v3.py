@@ -1,7 +1,8 @@
-"""Desk stands for the 2003 Civic gauge cluster: v2 low profile (45 deg) and v3 three-angle (30/45/60 deg).
+"""Desk stands for the 2003 Civic gauge cluster: v2 low profile (45 deg) and v3 / v3.1 three-angle (30/45/60 deg).
+v3.1 = v3 with the screw holes carried on right through the leg and threaded M3 behind the nut.
 
-    pip install cadquery
-    python stand_v2_v3.py    -> STL (already in print orientation) + STEP in v2_low_profile/ and v3_three_angle/
+    pip install cadquery manifold3d
+    python stand_v2_v3.py    -> STL (already in print orientation) + STEP in v2_low_profile/, v3_three_angle/, v3.1_three_angle/
 
 The tab fit is the same as in v1_standard. New here: the M3 nuts drop into slots in the top of the
 rear wall and stop exactly behind the screw holes, so nobody has to reach under the stand.
@@ -16,6 +17,8 @@ overhang beyond 45 deg in that position: slots end in a 45 deg peak, screw holes
 import math
 from pathlib import Path
 import cadquery as cq
+import manifold3d as m3
+import numpy as np
 
 # ---- measured on the cluster (same values as v1_standard) --------------------
 TAB_W = 36.6          # overall width (calipers, left tab)
@@ -50,6 +53,9 @@ WF = GAP / 2 + FLOOR_F + HEAD_H            # w of the front wall's outer face
 WR = -(GAP / 2 + SKIN + NUT_T + OUTER)     # w of the rear wall's outer face
 POCKET_W = TAB_W + 2 * CLR_W
 WIDTH = POCKET_W + 2 * SIDE
+THREAD_P = 0.5        # v3.1: M3 x 0.5
+THREAD_MAJOR = 3.2    # M3 + 0.2 for the printer
+THREAD_MINOR = THREAD_MAJOR - 1.0825 * THREAD_P
 PEAK_DROP = 0.1       # v3: the nut slot's peak starts this much lower, so its corners still stop the nut turning
 PEAK_WALL = 1.8       # v3: plastic left above the 45 deg peak that closes the tab slot
 PEAK_INNER = POCKET_W / 2 + GAP / 2 + PEAK_WALL     # v3: Y of the leg's inner side
@@ -63,10 +69,12 @@ FOOT_END_T = 4.0      # thickness at the rear end
 
 
 class Slot:
-    def __init__(self, angle, x, z, peaked=False):
+    def __init__(self, angle, x, z, peaked=False, hole_end=None):
         """Tab at `angle` to the table; its bottom end (mid-thickness) at (x, z).
-        peaked: no overhang beyond 45 deg when printed on the outer side."""
+        peaked: no overhang beyond 45 deg when printed on the outer side.
+        hole_end: w where the screw clearance hole stops (default: just past the rear wall)."""
         self.angle, self.x, self.z, self.peaked = angle, x, z, peaked
+        self.hole_end = WR - 0.6 if hole_end is None else hole_end
         self.c, self.s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
         self.plane = cq.Plane(origin=(x, 0, z), xDir=(0, 1, 0), normal=(self.c, 0, self.s))
 
@@ -105,7 +113,7 @@ class Slot:
                                       (y0 + RIB_Y + RIB_W, w0), (y0 + RIB_Y + RIB_W, w0 + 1)]).close().extrude(DROP + top))
         yield notch.intersect(cq.Workplane("XY", origin=(0, 0, RIB_FLOOR)).rect(999, 999).extrude(999))
         for y in HOLES_Y:
-            yield self.place(rod_(SCREW_D, y, WR - 0.6, WF + 1))
+            yield self.place(rod_(SCREW_D, y, self.hole_end, WF + 1))
             yield self.place(rod_(HEAD_D, y, GAP / 2 + FLOOR_F, WF + 60))        # head and hex key path
             lo, h = HOLE_U - NUT_CORNER, NUT_W / 2
             v = lo + h * math.tan(math.radians(30))
@@ -203,15 +211,118 @@ V3_L, V3_FOOT_W = 175.0, 20.0
 V3_SLOTS = [Slot(60, 22.0, 14.5, True), Slot(45, 43.0, 14.0, True), Slot(30, 63.5, 8.0, True)]
 
 
-def v3():
-    a, b, c = V3_SLOTS
+def v3(slots=V3_SLOTS):
+    a, b, c = slots
     body = a.block([(0, 0), (0, NOSE), a.on_face(14.0, WF)])
     body = body.union(b.block([b.on_face(0, WF)])).union(c.block([c.on_face(0, WF)]))
     top = c.xz(ENGAGE, WR)
     # the foot thins out quickly: at 30 deg the housing's rear edge hangs just above it
     body = body.union(prism([(c.x, 0), (c.x, top[1]), top, (top[0] + 16, 6.2), (V3_L, FOOT_END_T), (V3_L, 0)], PEAK_INNER))
-    return finish(body, top[0], V3_L, V3_FOOT_W, V3_SLOTS, [(str(s.angle), *s.xz(ENGAGE / 2, 0), 6) for s in V3_SLOTS],
+    return finish(body, top[0], V3_L, V3_FOOT_W, slots, [(str(s.angle), *s.xz(ENGAGE / 2, 0), 6) for s in slots],
                   PEAK_INNER)
+
+
+# ---- v3.1: v3 with threaded holes right through -------------------------------
+NUT_BACK = -(GAP / 2 + SKIN + NUT_T)       # w of the nut slot's rear face; the thread starts here
+V31_SLOTS = [Slot(s.angle, s.x, s.z, True, NUT_BACK) for s in V3_SLOTS]
+
+
+def exit_w(s):
+    """w where the screw axis comes out of the leg's underside."""
+    return -(s.z + HOLE_U * s.s) / s.c
+
+
+def v31():
+    """Solids with smooth core holes (for STEP); threaded() cuts the thread into the mesh."""
+    legs = v3(V31_SLOTS)
+    for name, (leg, inner) in legs.items():
+        for s in V31_SLOTS:
+            for y in HOLES_Y:
+                c = s.place(teardrop(THREAD_MINOR, y, exit_w(s) - 4, NUT_BACK + 0.01))
+                leg = leg.cut(c if inner > 0 else c.mirror("XZ"))
+        legs[name] = (leg, inner)
+    return legs
+
+
+def to_manifold(wp, tol=0.02, ang=0.1):
+    v, f = wp.val().tessellate(tol, ang)
+    v, idx = np.unique(np.round([p.toTuple() for p in v], 6), axis=0, return_inverse=True)
+    f = idx.reshape(-1)[np.array(f)]
+    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])]
+    m = m3.Manifold(m3.Mesh64(v, f.astype(np.uint64)))
+    assert m.status() == m3.Error.NoError and m.volume() > 0, m.status()
+    return m
+
+
+def thread(length, major, minor, n=28, hand=1):
+    """Solid M3 thread shape along +Z from z = 0 (60 deg flanks); hand = 1 is right-handed."""
+    p, r0, r1 = THREAD_P, minor / 2, major / 2
+    z0 = np.array([0, p / 8, p / 8 + 5 * p / 16, 3 * p / 4])          # crest flat p/8, flank, root flat p/4, flank
+    r = np.array([r1, r1, r0, r0])
+    turns = math.ceil(length / p) + 4
+    zj, rj = np.concatenate([z0 + p * k for k in range(turns)]) - 2 * p, np.tile(r, turns)
+    m = len(zj) - 4                                                   # rows; column n is column 0 one pitch on
+    a = 2 * math.pi * np.arange(n) / n
+    pts = [(rj[j] * math.cos(t), rj[j] * math.sin(t), zj[j] + p * i / n) for i, t in enumerate(a) for j in range(m + 4)]
+    vid = lambda i, j: i * (m + 4) + j if i < n else j + 4
+    f = []
+    for i in range(n):
+        for j in range(m - 1):
+            q = vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)
+            f += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
+    lo = [vid(i, 0) for i in range(n)] + [vid(0, j) for j in (4, 3, 2, 1)]
+    hi = [vid(i, m - 1) for i in range(n)] + [vid(0, m - 1 + j) for j in (4, 3, 2, 1)]
+    c0, c1 = len(pts), len(pts) + 1
+    pts += [(0, 0, zj[0] - 0.2), (0, 0, zj[m + 3] + 0.2)]
+    f += [(c0, b, a_) for a_, b in zip(lo, lo[1:] + lo[:1])] + [(c1, a_, b) for a_, b in zip(hi, hi[1:] + hi[:1])]
+    pts, f = np.array(pts, float), np.array(f)
+    used, idx = np.unique(f, return_inverse=True)
+    pts, f = pts[used], idx.reshape(f.shape)
+    if hand < 0:
+        pts, f = pts * [1, -1, 1], f[:, ::-1]
+    t = m3.Manifold(m3.Mesh64(pts, f.astype(np.uint64)))
+    assert t.status() == m3.Error.NoError and t.volume() > 0, (t.status(), t.volume())
+    return t ^ m3.Manifold.cylinder(length, 5)
+
+
+def along_hole(shape, s, y, inner):
+    """Put a shape made along +Z at the start of a thread; its +X points to the leg's inner side.
+    Rotation only, never mirrored: threads stay right-handed on both legs."""
+    x, z = s.xz(HOLE_U, NUT_BACK)
+    d, u = np.array([s.s, 0, -s.c]), np.array([0, inner, 0])
+    return shape.transform(np.column_stack([u, np.cross(d, u), d, [x, inner * y, z]]))
+
+
+def threaded(name):
+    """Mesh of the leg with real threads, cut from the leg without core holes (no coinciding surfaces)."""
+    leg, inner = v3(V31_SLOTS)[name]
+    m = to_manifold(leg)
+    q, k = THREAD_MAJOR * 1.02 / 2 / math.sqrt(2), THREAD_MAJOR * 1.02 / 2 * math.sqrt(2)
+    for s in V31_SLOTS:
+        n = NUT_BACK - exit_w(s) + 4
+        tip = m3.Manifold.extrude(m3.CrossSection([[(0, 0), (q, -q), (k, 0), (q, q)]]), n)      # 45 deg peak, no thread
+        cut = (thread(n, THREAD_MAJOR, THREAD_MINOR) + tip).translate((0, 0, -0.02))     # starts just inside the nut slot
+        for y in HOLES_Y:
+            m -= along_hole(cut, s, y, inner)
+    return m.simplify(0.004)
+
+
+def printable_mesh(m, inner):
+    m = m.rotate((90 * inner, 0, 0))
+    x0, y0, z0, x1, y1, _ = m.bounding_box()
+    return m.translate((-(x0 + x1) / 2, -(y0 + y1) / 2, -z0))
+
+
+def write_stl(m, path):
+    me = m.to_mesh64()
+    v, idx = np.unique(np.asarray(me.vert_properties)[:, :3].astype("<f4"), axis=0, return_inverse=True)
+    f = idx.reshape(-1)[np.asarray(me.tri_verts).astype(np.int64)]
+    t = v[f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])]]
+    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    rec = np.zeros(len(t), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+    rec["n"], rec["v"] = n, t
+    Path(path).write_bytes(b"M3 threaded leg".ljust(80) + np.uint32(len(t)).tobytes() + rec.tobytes())
 
 
 def printable(part, inner):
@@ -250,7 +361,8 @@ def mini_test(wall=2.0):
     return body.cut(slab([(-11, -g), (11, -g), (11 + g, 0), (11, g), (-11, g)], bottom - 1, 0))
 
 
-VERSIONS = {"v2_low_profile": (v2, V2_SLOTS), "v3_three_angle": (v3, V3_SLOTS)}
+VERSIONS = {"v2_low_profile": (v2, V2_SLOTS), "v3_three_angle": (v3, V3_SLOTS),
+            "v3.1_three_angle": (v31, V31_SLOTS)}
 
 if __name__ == "__main__":
     here = Path(__file__).parent
@@ -261,7 +373,10 @@ if __name__ == "__main__":
         out.mkdir(exist_ok=True)
         for name, (leg, inner) in make().items():
             cq.exporters.export(leg, str(out / f"leg_{name}.step"))
-            cq.exporters.export(printable(leg, inner), str(out / f"leg_{name}.stl"), **fine)
+            if make is v31:
+                write_stl(printable_mesh(threaded(name), inner), out / f"leg_{name}.stl")
+            else:
+                cq.exporters.export(printable(leg, inner), str(out / f"leg_{name}.stl"), **fine)
             if version == "v2_low_profile":
                 cq.exporters.export(tests[name], str(out / f"fit_test_{name}.stl"), **fine)
             bb = leg.val().BoundingBox()
