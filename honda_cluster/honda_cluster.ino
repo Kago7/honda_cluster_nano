@@ -26,8 +26,10 @@
     P<v>     set tach pulses per engine revolution directly
     O<ms>    serial watchdog: zero gauges if no command for <ms> (0 = off)
     E        save calibration to EEPROM
-    W        continuous sweep: speedo 0-240-0 km/h (5 s), coolant C-H-C (10 s);
-             also runs from boot; any S/M/R/F/T/Z/C/G command stops it
+    X        power-on self test (also runs once after every reset): all gauges
+             0 -> max -> 0 and all known lamps on, over 3 s; any command aborts it
+    W        continuous demo sweep: speedo 0-240-0 km/h (5 s), coolant C-H-C (10 s);
+             any S/M/R/F/T/Z/C/G/B/L command stops it
     W<hz>    raw speedo sweep 0 -> <hz> Hz, ignores calibration
     D        diagnose: measure the actual frequency on D9 / D10
     G<pct>   coolant gauge, 0 = bottom (C) .. 100 = top (H)  e.g. G50
@@ -392,7 +394,7 @@ void printStatus() {
 }
 
 // Continuous speedo sweep: runs from boot until a gauge command arrives. 'W' restarts it.
-bool demoMode = true;
+bool demoMode = false;
 const uint32_t DEMO_RAMP_MS = 2000;   // 0 -> 240 time (and 240 -> 0)
 const uint32_t DEMO_HOLD_MS = 500;    // pause at top and bottom
 const uint32_t DEMO_ECT_MS  = 10000;  // coolant sweep period C -> H -> C (gauge is heavily damped)
@@ -414,7 +416,36 @@ void demoUpdate() {
 }
 
 void startDemo() { demoMode = true;  setRpm(0); Serial.println(F("speedo + coolant sweep running (any gauge command stops it)")); }
-void stopDemo()  { if (demoMode) { demoMode = false; setSpeedKmh(0); setEctPct(0); Serial.println(F("sweep stopped")); } }
+
+// Power-on self test: once after reset, every gauge sweeps 0 -> max -> 0 and every lamp we can
+// drive is lit, over SELFTEST_MS. Any command aborts it. Afterwards everything is at rest.
+const uint32_t SELFTEST_MS = 3000;
+const float    SELFTEST_RPM = 8000.0f;
+bool     selfTest = false;
+uint32_t selfTestStartMs = 0;
+
+void allLamps(bool on) { setLamp(LAMP_BATTERY, on); busSlot3 = on; }   // battery + seatbelt
+
+void restAll() { setSpeedKmh(0); setRpm(0); setEctPct(0); allLamps(false); }
+
+void startSelfTest() { selfTest = true; selfTestStartMs = millis(); allLamps(true); Serial.println(F("self test")); }
+
+void selfTestUpdate() {
+  static uint32_t lastMs = 0;
+  uint32_t now = millis(), t = now - selfTestStartMs;
+  if (t >= SELFTEST_MS) { selfTest = false; restAll(); Serial.println(F("self test done")); return; }
+  if (now - lastMs < 20) return;
+  lastMs = now;
+  float f = (t < SELFTEST_MS / 2) ? 2.0f * t / SELFTEST_MS : 2.0f - 2.0f * t / SELFTEST_MS;  // 0 -> 1 -> 0
+  setSpeedKmh(SWEEP_KMH * f);
+  setRpm(SELFTEST_RPM * f);
+  setEctPct(100.0f * f);
+}
+
+void stopDemo() {
+  if (selfTest) { selfTest = false; restAll(); Serial.println(F("self test aborted")); }
+  if (demoMode) { demoMode = false; setSpeedKmh(0); setEctPct(0); Serial.println(F("sweep stopped")); }
+}
 
 // Raw speed-channel sweep 0 -> maxHz, independent of calibration.
 // Prints the frequency as it goes so you can see where the needle starts to move.
@@ -445,7 +476,7 @@ void measurePin(const __FlashStringHelper *name, uint8_t pin, uint8_t ch) {
 bool handleToken(char *t) {
   char c = toupper(t[0]);
   float v = atof(t + 1);
-  if (strchr("SMRFTZCG", c) || (c == 'W' && v > 0)) stopDemo();   // PC / user takes over the gauges
+  if (strchr("SMRFTZCGBLX", c) || (c == 'W' && v > 0)) stopDemo();   // PC / user takes over the gauges
   switch (c) {
     case 'S': setSpeedKmh(v); return true;
     case 'M': setSpeedKmh(v * 1.609344f); return true;
@@ -459,6 +490,7 @@ bool handleToken(char *t) {
     case 'O': cfg.timeoutMs = (uint16_t)v;         printStatus(); return true;
     case 'E': EEPROM.put(0, cfg); Serial.println(F("saved")); return true;
     case 'W': if (v > 0) sweepRawSpeed(v); else startDemo(); return true;
+    case 'X': startSelfTest(); return true;          // run the power-on self test again
     case 'D': measurePin(F("speed"), PIN_SPEED, CH_SPEED);
               measurePin(F("tach "), PIN_TACH,  CH_TACH); return true;
     case 'Z': zeroAll(); return true;
@@ -514,7 +546,7 @@ void setup() {
   zeroAll();
   Serial.println(F("honda_cluster ready"));
   printStatus();
-  startDemo();
+  startSelfTest();
 }
 
 void loop() {
@@ -532,7 +564,8 @@ void loop() {
   if (busEmu) busService();
   else if (commRepeatMs && commLen && millis() - commLastMs >= commRepeatMs) commSendFrame();
 
-  if (demoMode) demoUpdate();
+  if (selfTest) selfTestUpdate();
+  else if (demoMode) demoUpdate();
   else if (cfg.timeoutMs && (curKmh > 0 || curRpm > 0) && millis() - lastCmdMs > cfg.timeoutMs)
     zeroAll();
 }
